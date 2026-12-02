@@ -8,6 +8,7 @@
 import json
 import os
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import yfinance as yf
 from playwright.sync_api import sync_playwright
@@ -17,10 +18,15 @@ from playwright.sync_api import sync_playwright
 # ------------------------------------------------------------
 TEMPLATE = "fechamento.html"
 SAIDA_DIR = "saida"
+FUSO = ZoneInfo("America/Sao_Paulo")   # o servidor do GitHub roda em UTC
 
 # Gráfico em destaque: Ibovespa em dólar, representado pelo ETF EWZ
 EWZ_TICKER = "EWZ"
 EWZ_PREGOES = 40          # quantos pregões aparecem no gráfico
+
+# Se o cálculo pela cotação oficial e pelo histórico divergirem mais que
+# isso (em pontos percentuais), o log avisa — sinal de dado estranho.
+TOLERANCIA_PP = 0.5
 
 MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho",
          "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
@@ -57,22 +63,68 @@ def fmt_var(pct):
     return f"{sinal}{abs(pct):.2f}".replace(".", ",") + "%"
 
 
+def agora():
+    return datetime.now(FUSO)
+
+
 def data_por_extenso():
-    agora = datetime.now()
-    return f"{DIAS[agora.weekday()]}, {agora.day:02d} de {MESES[agora.month - 1]}"
+    d = agora()
+    return f"{DIAS[d.weekday()]}, {d.day:02d} de {MESES[d.month - 1]}"
 
 
+# ------------------------------------------------------------
+#  Leitura de dados
+# ------------------------------------------------------------
 def fechamentos(ticker, periodo="6mo"):
-    """Série de fechamentos diários, já sem valores vazios."""
-    h = yf.Ticker(ticker).history(period=periodo, interval="1d")
-    return h.dropna(subset=["Close"])["Close"].astype(float).tolist()
+    """Série de fechamentos diários: sem valores vazios e com UMA linha
+    por data. O Yahoo às vezes repete o último dia (barra parcial +
+    barra consolidada), o que zera ou distorce a variação."""
+    h = yf.Ticker(ticker).history(period=periodo, interval="1d", auto_adjust=False)
+    h = h.dropna(subset=["Close"])
+    datas = h.index.normalize()
+    h = h[~datas.duplicated(keep="last")]
+    return h["Close"].astype(float).tolist()
 
 
-def variacao_dia(ticker):
-    s = fechamentos(ticker, periodo="5d")
+def pelo_historico(ticker):
+    s = fechamentos(ticker, periodo="10d")
     if len(s) < 2:
         return None, None
     return s[-1], (s[-1] / s[-2] - 1) * 100
+
+
+def pela_cotacao(ticker):
+    """Preço atual e fechamento anterior do MESMO contrato, como o site do
+    Yahoo mostra. Evita o erro de virada de contrato em futuros (Brent)."""
+    info = yf.Ticker(ticker).info
+    preco = info.get("regularMarketPrice")
+    anterior = info.get("regularMarketPreviousClose")
+    if not preco or not anterior:
+        return None, None
+    return float(preco), (float(preco) / float(anterior) - 1) * 100
+
+
+def variacao_dia(ticker):
+    """Usa a cotação oficial; o histórico serve de reserva e de conferência."""
+    try:
+        p_cot, v_cot = pela_cotacao(ticker)
+    except Exception as e:
+        print(f"[aviso] {ticker}: cotação indisponível ({e}); usando histórico")
+        p_cot, v_cot = None, None
+
+    try:
+        p_hist, v_hist = pelo_historico(ticker)
+    except Exception as e:
+        print(f"[aviso] {ticker}: histórico indisponível ({e})")
+        p_hist, v_hist = None, None
+
+    if v_cot is not None and v_hist is not None and abs(v_cot - v_hist) > TOLERANCIA_PP:
+        print(f"[conferir] {ticker}: cotação {fmt_var(v_cot)} x histórico {fmt_var(v_hist)}"
+              f" — usando a cotação")
+
+    if v_cot is not None:
+        return p_cot, v_cot
+    return p_hist, v_hist
 
 
 # ------------------------------------------------------------
@@ -117,7 +169,7 @@ def coletar_ewz():
 # ------------------------------------------------------------
 def renderizar(payload):
     os.makedirs(SAIDA_DIR, exist_ok=True)
-    caminho = os.path.join(SAIDA_DIR, f"fechamento-{datetime.now():%Y-%m-%d}.png")
+    caminho = os.path.join(SAIDA_DIR, f"fechamento-{agora():%Y-%m-%d}.png")
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
